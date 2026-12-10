@@ -1,210 +1,253 @@
 #include "FileList.h"
 #include "sys/FileSystem.h"
+#include <array>
+#include <format>
+#include <memory>
 #include <shellapi.h>
-#include <vector>
-#include <stdio.h>
+
+namespace {
+
+struct MenuDestroyer {
+    void operator()(HMENU menu) const noexcept {
+        if (menu != nullptr) {
+            DestroyMenu(menu);
+        }
+    }
+};
+
+using UniqueMenu = std::unique_ptr<std::remove_pointer_t<HMENU>, MenuDestroyer>;
+
+constexpr std::wstring_view kParentDirLabel = L"[..]";
+
+}
 
 void FileList::Create(HWND parent, HINSTANCE instance, HWND addressBar) {
-    hInst = instance;
-    hAddressBar = addressBar;
-    
-    hListView = CreateWindowExW(
-        0, WC_LISTVIEWW, L"",
+    instance_ = instance;
+    addressBar_ = addressBar;
+
+    listView_ = CreateWindowExW(
+        0,
+        WC_LISTVIEWW,
+        L"",
         WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
         0, 0, 0, 0,
-        parent, (HMENU)1, hInst, NULL
+        parent,
+        reinterpret_cast<HMENU>(1),
+        instance_,
+        nullptr
     );
 
     SetupImageList();
 
-    LVCOLUMNW lvCol = {0};
+    std::wstring columnTitle = L"Name";
+    LVCOLUMNW lvCol{};
     lvCol.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
     lvCol.cx = 600;
-    lvCol.pszText = const_cast<LPWSTR>(L"Name");
-    ListView_InsertColumn(hListView, 0, &lvCol);
+    lvCol.pszText = columnTitle.data();
+    ListView_InsertColumn(listView_, 0, &lvCol);
 }
 
-void FileList::SetupImageList() {
-    SHFILEINFOW sfi = {0};
-    HIMAGELIST hSystemImageList = (HIMAGELIST)SHGetFileInfoW(
-        L"C:\\", 0, &sfi, sizeof(SHFILEINFOW), 
+void FileList::SetupImageList() noexcept {
+    SHFILEINFOW sfi{};
+    auto* systemImageList = reinterpret_cast<HIMAGELIST>(SHGetFileInfoW(
+        L"C:\\",
+        0,
+        &sfi,
+        sizeof(SHFILEINFOW),
         SHGFI_SYSICONINDEX | SHGFI_SMALLICON
-    );
-    ListView_SetImageList(hListView, hSystemImageList, LVSIL_SMALL);
+    ));
+    ListView_SetImageList(listView_, systemImageList, LVSIL_SMALL);
 }
 
-void FileList::Resize(int x, int y, int width, int height) {
-    if (hListView) MoveWindow(hListView, x, y, width, height, TRUE);
+void FileList::Resize(int x, int y, int width, int height) noexcept {
+    if (listView_ != nullptr) {
+        MoveWindow(listView_, x, y, width, height, TRUE);
+    }
 }
 
-std::wstring FileList::GetItemText(int index) {
-    wchar_t buffer[1024];
-    ListView_GetItemText(hListView, index, 0, buffer, 1024);
-    return std::wstring(buffer);
+std::wstring FileList::GetItemText(int index) const {
+    std::array<wchar_t, 1024> buffer{};
+    ListView_GetItemText(listView_, index, 0, buffer.data(), static_cast<int>(buffer.size()));
+    return std::wstring{buffer.data()};
 }
 
-std::wstring FileList::GetPathFromItem(int index) {
-    if (index == -1) return currentDirectory;
-
-    std::wstring filename = GetItemText(index);
-    if (filename == L"[..]") {
-        size_t lastSlash = currentDirectory.find_last_of(L"\\");
-        if (lastSlash != std::wstring::npos && lastSlash > 2)
-            return currentDirectory.substr(0, lastSlash);
-        return currentDirectory.substr(0, 3);
+std::filesystem::path FileList::GetPathFromItem(int index) const {
+    if (index == -1) {
+        return currentDirectory_;
     }
 
-    std::wstring fullPath = currentDirectory;
-    if (fullPath.back() != L'\\') fullPath += L"\\";
-    
-    if (filename.front() == L'[') {
-        fullPath += filename.substr(1, filename.length() - 2);
-    } else {
-        fullPath += filename;
+    const std::wstring filename = GetItemText(index);
+    if (filename == kParentDirLabel) {
+        return currentDirectory_.has_parent_path()
+            ? currentDirectory_.parent_path()
+            : currentDirectory_;
     }
-    return fullPath;
+
+    if (filename.size() >= 2 && filename.front() == L'[' && filename.back() == L']') {
+        const std::wstring_view folderName{filename.data() + 1, filename.size() - 2};
+        return currentDirectory_ / folderName;
+    }
+
+    return currentDirectory_ / filename;
 }
 
-std::wstring FileList::GetTarget(int index) {
-    if (index == -1) return L"";
-    std::wstring itemText = GetItemText(index);
-
-    if (itemText == L"[..]") {
-        size_t lastSlash = currentDirectory.find_last_of(L"\\");
-        if (lastSlash != std::wstring::npos && lastSlash > 2)
-            return currentDirectory.substr(0, lastSlash);
-        return currentDirectory.substr(0, 3);
+std::filesystem::path FileList::GetTarget(int index) const {
+    if (index == -1) {
+        return {};
     }
-
     return GetPathFromItem(index);
 }
 
-void FileList::Load(const std::wstring& path) {
-    ListView_DeleteAllItems(hListView);
-    currentDirectory = path;
+void FileList::Load(const std::filesystem::path& path) {
+    ListView_DeleteAllItems(listView_);
+    currentDirectory_ = path;
 
-    if (hAddressBar) {
-        SetWindowTextW(hAddressBar, currentDirectory.c_str());
+    if (addressBar_ != nullptr) {
+        SetWindowTextW(addressBar_, currentDirectory_.c_str());
     }
 
     int index = 0;
-    if (path.length() > 3) {
-        LVITEMW lvItem = {0};
+    if (currentDirectory_.has_parent_path() && currentDirectory_ != currentDirectory_.root_path()) {
+        std::wstring parentText{kParentDirLabel};
+        LVITEMW lvItem{};
         lvItem.mask = LVIF_TEXT | LVIF_IMAGE;
         lvItem.iItem = index++;
-        lvItem.pszText = const_cast<LPWSTR>(L"[..]");
+        lvItem.pszText = parentText.data();
         lvItem.iImage = FileSystem::GetFileIconIndex(L"dummy", FILE_ATTRIBUTE_DIRECTORY);
-        ListView_InsertItem(hListView, &lvItem);
+        ListView_InsertItem(listView_, &lvItem);
     }
 
-    auto files = FileSystem::ScanDirectory(path);
-
+    const auto files = FileSystem::ScanDirectory(currentDirectory_);
     for (const auto& file : files) {
-        LVITEMW lvItem = {0};
+        std::wstring displayName = file.isDirectory
+            ? std::format(L"[{}]", file.name)
+            : file.name;
+
+        LVITEMW lvItem{};
         lvItem.mask = LVIF_TEXT | LVIF_IMAGE;
         lvItem.iItem = index++;
-        
-        std::wstring displayName = file.name;
-        if (file.isDirectory) displayName = L"[" + displayName + L"]";
-        
-        lvItem.pszText = const_cast<LPWSTR>(displayName.c_str());
+        lvItem.pszText = displayName.data();
         lvItem.iImage = file.iconIndex;
-        
-        ListView_InsertItem(hListView, &lvItem);
+
+        ListView_InsertItem(listView_, &lvItem);
     }
 }
 
 void FileList::DeleteItem(int index) {
-    std::wstring fullPath = GetPathFromItem(index);
-    if (fullPath.empty()) return;
+    const std::filesystem::path fullPath = GetPathFromItem(index);
+    if (fullPath.empty()) {
+        return;
+    }
 
-    fullPath.push_back(L'\0'); 
+    std::wstring doubleNullPath = fullPath.wstring();
+    doubleNullPath.push_back(L'\0');
 
-    SHFILEOPSTRUCTW fileOp = {0};
-    fileOp.hwnd = hListView;
+    SHFILEOPSTRUCTW fileOp{};
+    fileOp.hwnd = listView_;
     fileOp.wFunc = FO_DELETE;
-    fileOp.pFrom = fullPath.c_str();
+    fileOp.pFrom = doubleNullPath.c_str();
     fileOp.fFlags = FOF_ALLOWUNDO;
 
     if (SHFileOperationW(&fileOp) == 0 && !fileOp.fAnyOperationsAborted) {
-        Load(currentDirectory);
+        Load(currentDirectory_);
     }
 }
 
-void FileList::ShowProperties(int index) {
-    std::wstring fullPath = GetPathFromItem(index);
-    if (fullPath.empty()) return;
+void FileList::ShowProperties(int index) const {
+    const std::filesystem::path fullPath = GetPathFromItem(index);
+    if (fullPath.empty()) {
+        return;
+    }
 
-    WIN32_FILE_ATTRIBUTE_DATA fileInfo;
+    WIN32_FILE_ATTRIBUTE_DATA fileInfo{};
     if (GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard, &fileInfo)) {
-        unsigned long long size = ((unsigned long long)fileInfo.nFileSizeHigh << 32) | fileInfo.nFileSizeLow;
-        
-        wchar_t msg[1024];
-        swprintf(msg, 1024, L"File: %ls\n\nSize: %llu bytes\nAttributes: %lu", 
-            fullPath.c_str(), size, fileInfo.dwFileAttributes);
+        const std::uint64_t size =
+            (static_cast<std::uint64_t>(fileInfo.nFileSizeHigh) << 32) | fileInfo.nFileSizeLow;
 
-        MessageBoxW(hListView, msg, L"Properties", MB_ICONINFORMATION);
+        const std::wstring message = std::format(
+            L"File: {}\n\nSize: {} bytes\nAttributes: {}",
+            fullPath.wstring(),
+            size,
+            fileInfo.dwFileAttributes
+        );
+
+        MessageBoxW(listView_, message.c_str(), L"Properties", MB_ICONINFORMATION);
     }
 }
 
-void FileList::OpenTerminal(int index) {
-    std::wstring targetDir = currentDirectory;
+void FileList::OpenTerminal(int index) const {
+    std::filesystem::path targetDir = currentDirectory_;
     if (index != -1) {
-        std::wstring itemPath = GetPathFromItem(index);
-        DWORD attrs = GetFileAttributesW(itemPath.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        const std::filesystem::path itemPath = GetPathFromItem(index);
+        std::error_code ec;
+        if (std::filesystem::is_directory(itemPath, ec)) {
             targetDir = itemPath;
         }
     }
-    ShellExecuteW(NULL, L"open", L"cmd.exe", NULL, targetDir.c_str(), SW_SHOWNORMAL);
+    ShellExecuteW(nullptr, L"open", L"cmd.exe", nullptr, targetDir.c_str(), SW_SHOWNORMAL);
 }
 
 void FileList::OnRightClick() {
-    POINT pt;
+    POINT pt{};
     GetCursorPos(&pt);
     POINT ptClient = pt;
-    ScreenToClient(hListView, &ptClient);
+    ScreenToClient(listView_, &ptClient);
 
-    LVHITTESTINFO hitInfo = {0};
+    LVHITTESTINFO hitInfo{};
     hitInfo.pt = ptClient;
-    ListView_HitTest(hListView, &hitInfo);
+    ListView_HitTest(listView_, &hitInfo);
 
-    HMENU hMenu = CreatePopupMenu();
-    int itemClicked = hitInfo.iItem;
-
-    if (itemClicked != -1) {
-        ListView_SetItemState(hListView, itemClicked, 
-            LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-
-        AppendMenuW(hMenu, MF_STRING, ACTION_OPEN, L"Open");
-        AppendMenuW(hMenu, MF_STRING, ACTION_PROPERTIES, L"Properties");
-        AppendMenuW(hMenu, MF_STRING, ACTION_TERMINAL, L"Open Terminal Here");
-        AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(hMenu, MF_STRING, ACTION_DELETE, L"Delete");
-    } else {
-        AppendMenuW(hMenu, MF_STRING, ACTION_TERMINAL, L"Open Terminal Here");
+    UniqueMenu menu{CreatePopupMenu()};
+    if (!menu) {
+        return;
     }
 
-    int selection = TrackPopupMenu(hMenu, 
-        TPM_RETURNCMD | TPM_RIGHTBUTTON, 
-        pt.x, pt.y, 
-        0, hListView, NULL
-    );
+    const int itemClicked = hitInfo.iItem;
+    if (itemClicked != -1) {
+        ListView_SetItemState(
+            listView_,
+            itemClicked,
+            LVIS_SELECTED | LVIS_FOCUSED,
+            LVIS_SELECTED | LVIS_FOCUSED
+        );
 
-    DestroyMenu(hMenu);
+        AppendMenuW(menu.get(), MF_STRING, static_cast<UINT_PTR>(MenuAction::Open), L"Open");
+        AppendMenuW(menu.get(), MF_STRING, static_cast<UINT_PTR>(MenuAction::Properties), L"Properties");
+        AppendMenuW(menu.get(), MF_STRING, static_cast<UINT_PTR>(MenuAction::Terminal), L"Open Terminal Here");
+        AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu.get(), MF_STRING, static_cast<UINT_PTR>(MenuAction::Delete), L"Delete");
+    } else {
+        AppendMenuW(menu.get(), MF_STRING, static_cast<UINT_PTR>(MenuAction::Terminal), L"Open Terminal Here");
+    }
+
+    const auto selection = static_cast<MenuAction>(TrackPopupMenu(
+        menu.get(),
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        listView_,
+        nullptr
+    ));
 
     switch (selection) {
-        case ACTION_OPEN: {
-             NMITEMACTIVATE nm = {0};
-             nm.hdr.hwndFrom = hListView;
-             nm.hdr.idFrom = 1;
-             nm.hdr.code = NM_DBLCLK;
-             nm.iItem = itemClicked;
-             SendMessage(GetParent(hListView), WM_NOTIFY, 1, (LPARAM)&nm);
-             break;
+        case MenuAction::Open: {
+            NMITEMACTIVATE nm{};
+            nm.hdr.hwndFrom = listView_;
+            nm.hdr.idFrom = 1;
+            nm.hdr.code = NM_DBLCLK;
+            nm.iItem = itemClicked;
+            SendMessageW(GetParent(listView_), WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&nm));
+            break;
         }
-        case ACTION_DELETE: DeleteItem(itemClicked); break;
-        case ACTION_PROPERTIES: ShowProperties(itemClicked); break;
-        case ACTION_TERMINAL: OpenTerminal(itemClicked); break;
+        case MenuAction::Delete:
+            DeleteItem(itemClicked);
+            break;
+        case MenuAction::Properties:
+            ShowProperties(itemClicked);
+            break;
+        case MenuAction::Terminal:
+            OpenTerminal(itemClicked);
+            break;
     }
 }

@@ -1,9 +1,15 @@
 #include "FileSystem.h"
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <memory>
 #include <shellapi.h>
-#include <vector>
+#include <span>
 #include <winternl.h>
 
-typedef struct _MY_FILE_DIRECTORY_INFORMATION {
+namespace {
+
+struct DirectoryEntryInfo {
     ULONG NextEntryOffset;
     ULONG FileIndex;
     LARGE_INTEGER CreationTime;
@@ -15,108 +21,129 @@ typedef struct _MY_FILE_DIRECTORY_INFORMATION {
     ULONG FileAttributes;
     ULONG FileNameLength;
     WCHAR FileName[1];
-} MY_FILE_DIRECTORY_INFORMATION, *PMY_FILE_DIRECTORY_INFORMATION;
+};
 
-#define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
-#define STATUS_NO_MORE_FILES ((NTSTATUS)0x80000006L)
-#define FileDirectoryInformation 1
+constexpr NTSTATUS kStatusSuccess = 0x00000000L;
+constexpr NTSTATUS kStatusNoMoreFiles = static_cast<NTSTATUS>(0x80000006L);
+constexpr auto kFileDirectoryInformation = static_cast<FILE_INFORMATION_CLASS>(1);
+constexpr ULONG kScanBufferSize = 64 * 1024;
 
-extern "C" {
-    NTSTATUS NTAPI NtQueryDirectoryFile(
-        HANDLE FileHandle,
-        HANDLE Event,
-        PIO_APC_ROUTINE ApcRoutine,
-        PVOID ApcContext,
-        PIO_STATUS_BLOCK IoStatusBlock,
-        PVOID FileInformation,
-        ULONG Length,
-        FILE_INFORMATION_CLASS FileInformationClass,
-        BOOLEAN ReturnSingleEntry,
-        PUNICODE_STRING FileName,
-        BOOLEAN RestartScan
-    );
+struct HandleCloser {
+    void operator()(HANDLE handle) const noexcept {
+        if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+    }
+};
+
+using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+extern "C" NTSTATUS NTAPI NtQueryDirectoryFile(
+    HANDLE FileHandle,
+    HANDLE Event,
+    PIO_APC_ROUTINE ApcRoutine,
+    PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock,
+    PVOID FileInformation,
+    ULONG Length,
+    FILE_INFORMATION_CLASS FileInformationClass,
+    BOOLEAN ReturnSingleEntry,
+    PUNICODE_STRING FileName,
+    BOOLEAN RestartScan
+);
+
 }
 
-int FileSystem::GetFileIconIndex(const std::wstring& path, DWORD attributes) {
-    SHFILEINFOW sfi = {0};
-    UINT flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
-    SHGetFileInfoW(path.c_str(), attributes, &sfi, sizeof(sfi), flags);
+int FileSystem::GetFileIconIndex(std::wstring_view path, DWORD attributes) noexcept {
+    SHFILEINFOW sfi{};
+    constexpr UINT flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
+    const std::wstring nullTerminatedPath{path};
+    SHGetFileInfoW(nullTerminatedPath.c_str(), attributes, &sfi, sizeof(sfi), flags);
     return sfi.iIcon;
 }
 
 std::vector<std::wstring> FileSystem::GetDrives() {
     std::vector<std::wstring> drives;
-    DWORD mask = GetLogicalDrives(); 
+    const DWORD mask = GetLogicalDrives();
+    drives.reserve(std::popcount(mask));
+
     for (int i = 0; i < 26; ++i) {
-        if (mask & (1 << i)) {
-            wchar_t driveName[] = { (wchar_t)(L'A' + i), L':', L'\\', L'\0' };
-            drives.push_back(driveName);
+        if ((mask & (1UL << i)) != 0) {
+            const std::array<wchar_t, 4> driveName{
+                static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0'
+            };
+            drives.emplace_back(driveName.data());
         }
     }
     return drives;
 }
 
-std::vector<FileEntry> FileSystem::ScanDirectory(const std::wstring& directory) {
+std::vector<FileEntry> FileSystem::ScanDirectory(const std::filesystem::path& directory) {
     std::vector<FileEntry> entries;
 
-    HANDLE hDir = CreateFileW(
+    UniqueHandle dirHandle{CreateFileW(
         directory.c_str(),
         FILE_LIST_DIRECTORY | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
+        nullptr,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS,
-        NULL
-    );
+        nullptr
+    )};
 
-    if (hDir == INVALID_HANDLE_VALUE) return entries;
+    if (!dirHandle || dirHandle.get() == INVALID_HANDLE_VALUE) {
+        return entries;
+    }
 
-    const ULONG BUFFER_SIZE = 64 * 1024; 
-    std::vector<BYTE> buffer(BUFFER_SIZE);
-
-    IO_STATUS_BLOCK ioStatus;
-    NTSTATUS status;
+    std::vector<std::byte> buffer(kScanBufferSize);
+    IO_STATUS_BLOCK ioStatus{};
     bool firstCall = true;
 
     while (true) {
-        status = NtQueryDirectoryFile(
-            hDir, NULL, NULL, NULL, &ioStatus,
-            buffer.data(), BUFFER_SIZE,
-            (FILE_INFORMATION_CLASS)FileDirectoryInformation,
+        const NTSTATUS status = NtQueryDirectoryFile(
+            dirHandle.get(),
+            nullptr,
+            nullptr,
+            nullptr,
+            &ioStatus,
+            buffer.data(),
+            static_cast<ULONG>(buffer.size()),
+            kFileDirectoryInformation,
             FALSE,
-            NULL,
+            nullptr,
             firstCall ? TRUE : FALSE
         );
 
-        if (status == STATUS_NO_MORE_FILES) break;
-        if (status != STATUS_SUCCESS) break;
+        if (status == kStatusNoMoreFiles || status != kStatusSuccess) {
+            break;
+        }
 
-        BYTE* p = buffer.data();
-        while (true) {
-            auto* info = (PMY_FILE_DIRECTORY_INFORMATION)p;
-
-            std::wstring fileName(info->FileName, info->FileNameLength / sizeof(WCHAR));
+        std::span<const std::byte> remaining{buffer};
+        while (!remaining.empty()) {
+            const auto* info = reinterpret_cast<const DirectoryEntryInfo*>(remaining.data());
+            const std::wstring_view fileName{
+                info->FileName,
+                info->FileNameLength / sizeof(WCHAR)
+            };
 
             if (fileName != L"." && fileName != L"..") {
                 FileEntry entry;
-                entry.name = fileName;
+                entry.name.assign(fileName);
                 entry.attributes = info->FileAttributes;
-                entry.isDirectory = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-                
-                entry.fullPath = directory;
-                if (entry.fullPath.back() != L'\\') entry.fullPath += L"\\";
-                entry.fullPath += fileName;
-
-                entry.iconIndex = GetFileIconIndex(entry.fullPath, entry.attributes);
-                entries.push_back(entry);
+                entry.isDirectory = (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                entry.fullPath = directory / fileName;
+                entry.iconIndex = GetFileIconIndex(entry.fullPath.native(), entry.attributes);
+                entries.push_back(std::move(entry));
             }
 
-            if (info->NextEntryOffset == 0) break;
-            p += info->NextEntryOffset;
+            if (info->NextEntryOffset == 0) {
+                break;
+            }
+            remaining = remaining.subspan(info->NextEntryOffset);
         }
+
         firstCall = false;
     }
 
-    CloseHandle(hDir);
     return entries;
 }

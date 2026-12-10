@@ -1,46 +1,45 @@
 #include "History.h"
+#include <utility>
 
-void History::Initialize(const std::wstring& startPath) {
-    currentPath = startPath;
-    backStack.clear();
-    forwardStack.clear();
+void History::Initialize(std::wstring_view startPath) {
+    currentPath_.assign(startPath);
+    backStack_.clear();
+    forwardStack_.clear();
 }
 
-void History::Visit(const std::wstring& path) {
-    if (path == currentPath) return;
-
-    if (!currentPath.empty()) {
-        backStack.push_back(currentPath);
+void History::Visit(std::wstring_view path) {
+    if (path == currentPath_) {
+        return;
     }
-    
-    currentPath = path;
-    forwardStack.clear();
+
+    if (!currentPath_.empty()) {
+        backStack_.push_back(std::move(currentPath_));
+    }
+
+    currentPath_.assign(path);
+    forwardStack_.clear();
 }
 
 std::wstring History::GoBack() {
-    if (backStack.empty()) return currentPath;
+    if (backStack_.empty()) {
+        return currentPath_;
+    }
 
-    forwardStack.push_back(currentPath);
-    currentPath = backStack.back();
-    backStack.pop_back();
+    forwardStack_.push_back(std::move(currentPath_));
+    currentPath_ = std::move(backStack_.back());
+    backStack_.pop_back();
 
-    return currentPath;
+    return currentPath_;
 }
 
 std::wstring History::GoForward() {
-    if (forwardStack.empty()) return currentPath;
+    if (forwardStack_.empty()) {
+        return currentPath_;
+    }
 
-    backStack.push_back(currentPath);
-    currentPath = forwardStack.back();
-    forwardStack.pop_back();
+    backStack_.push_back(std::move(currentPath_));
+    currentPath_ = std::move(forwardStack_.back());
+    forwardStack_.pop_back();
 
-    return currentPath;
-}
-
-bool History::CanGoBack() const {
-    return !backStack.empty();
-}
-
-bool History::CanGoForward() const {
-    return !forwardStack.empty();
+    return currentPath_;
 }
