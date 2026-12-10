@@ -1,6 +1,8 @@
 #include "FileList.h"
 #include "sys/FileSystem.h"
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <format>
 #include <memory>
 #include <shellapi.h>
@@ -18,6 +20,36 @@ struct MenuDestroyer {
 using UniqueMenu = std::unique_ptr<std::remove_pointer_t<HMENU>, MenuDestroyer>;
 
 constexpr std::wstring_view kParentDirLabel = L"[..]";
+
+std::wstring FormatByteSize(std::uintmax_t bytes) {
+    constexpr std::array<std::wstring_view, 5> units{L"B", L"KB", L"MB", L"GB", L"TB"};
+    double size = static_cast<double>(bytes);
+    std::size_t unitIndex = 0;
+
+    while (size >= 1024.0 && unitIndex < units.size() - 1) {
+        size /= 1024.0;
+        ++unitIndex;
+    }
+
+    if (unitIndex == 0) {
+        return std::format(L"{} B", bytes);
+    }
+    return std::format(L"{:.1f} {}", size, units[unitIndex]);
+}
+
+std::wstring FormatLastWriteTime(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto ftime = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        return L"-";
+    }
+
+    const auto sctp = std::chrono::clock_cast<std::chrono::system_clock>(ftime);
+    const auto localTime = std::chrono::current_zone()->to_local(
+        std::chrono::floor<std::chrono::minutes>(sctp)
+    );
+    return std::format(L"{:%Y-%m-%d %H:%M}", localTime);
+}
 
 }
 
@@ -37,14 +69,26 @@ void FileList::Create(HWND parent, HINSTANCE instance, HWND addressBar) {
         nullptr
     );
 
+    ListView_SetExtendedListViewStyle(
+        listView_,
+        LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER
+    );
+
     SetupImageList();
 
-    std::wstring columnTitle = L"Name";
-    LVCOLUMNW lvCol{};
-    lvCol.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-    lvCol.cx = 600;
-    lvCol.pszText = columnTitle.data();
-    ListView_InsertColumn(listView_, 0, &lvCol);
+    auto insertColumn = [this](int idx, std::wstring title, int width, int fmt = LVCFMT_LEFT) {
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
+        col.fmt = fmt;
+        col.cx = width;
+        col.pszText = title.data();
+        ListView_InsertColumn(listView_, idx, &col);
+    };
+
+    insertColumn(0, L"Name", 380);
+    insertColumn(1, L"Type", 110);
+    insertColumn(2, L"Size", 100, LVCFMT_RIGHT);
+    insertColumn(3, L"Date Modified", 150);
 }
 
 void FileList::SetupImageList() noexcept {
@@ -62,7 +106,28 @@ void FileList::SetupImageList() noexcept {
 void FileList::Resize(int x, int y, int width, int height) noexcept {
     if (listView_ != nullptr) {
         MoveWindow(listView_, x, y, width, height, TRUE);
+        AutoSizeColumns(width);
     }
+}
+
+void FileList::AutoSizeColumns(int totalWidth) noexcept {
+    if (listView_ == nullptr || totalWidth <= 0) {
+        return;
+    }
+    constexpr int typeWidth = 110;
+    constexpr int sizeWidth = 100;
+    constexpr int dateWidth = 150;
+    constexpr int scrollbarPadding = 24;
+    const int nameWidth = std::max(180, totalWidth - typeWidth - sizeWidth - dateWidth - scrollbarPadding);
+
+    ListView_SetColumnWidth(listView_, 0, nameWidth);
+    ListView_SetColumnWidth(listView_, 1, typeWidth);
+    ListView_SetColumnWidth(listView_, 2, sizeWidth);
+    ListView_SetColumnWidth(listView_, 3, dateWidth);
+}
+
+int FileList::GetItemCount() const noexcept {
+    return listView_ != nullptr ? ListView_GetItemCount(listView_) : 0;
 }
 
 std::wstring FileList::GetItemText(int index) const {
@@ -99,6 +164,7 @@ std::filesystem::path FileList::GetTarget(int index) const {
 }
 
 void FileList::Load(const std::filesystem::path& path) {
+    SendMessageW(listView_, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(listView_);
     currentDirectory_ = path;
 
@@ -109,15 +175,25 @@ void FileList::Load(const std::filesystem::path& path) {
     int index = 0;
     if (currentDirectory_.has_parent_path() && currentDirectory_ != currentDirectory_.root_path()) {
         std::wstring parentText{kParentDirLabel};
+        std::wstring parentType = L"Parent Folder";
         LVITEMW lvItem{};
         lvItem.mask = LVIF_TEXT | LVIF_IMAGE;
-        lvItem.iItem = index++;
+        lvItem.iItem = index;
         lvItem.pszText = parentText.data();
         lvItem.iImage = FileSystem::GetFileIconIndex(L"dummy", FILE_ATTRIBUTE_DIRECTORY);
         ListView_InsertItem(listView_, &lvItem);
+        ListView_SetItemText(listView_, index, 1, parentType.data());
+        ++index;
     }
 
-    const auto files = FileSystem::ScanDirectory(currentDirectory_);
+    auto files = FileSystem::ScanDirectory(currentDirectory_);
+    std::ranges::sort(files, [](const FileEntry& a, const FileEntry& b) {
+        if (a.isDirectory != b.isDirectory) {
+            return a.isDirectory > b.isDirectory;
+        }
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+
     for (const auto& file : files) {
         std::wstring displayName = file.isDirectory
             ? std::format(L"[{}]", file.name)
@@ -125,12 +201,34 @@ void FileList::Load(const std::filesystem::path& path) {
 
         LVITEMW lvItem{};
         lvItem.mask = LVIF_TEXT | LVIF_IMAGE;
-        lvItem.iItem = index++;
+        lvItem.iItem = index;
         lvItem.pszText = displayName.data();
         lvItem.iImage = file.iconIndex;
-
         ListView_InsertItem(listView_, &lvItem);
+
+        std::wstring typeLabel;
+        std::wstring sizeLabel;
+        if (file.isDirectory) {
+            typeLabel = L"Folder";
+            sizeLabel = L"-";
+        } else {
+            const auto ext = file.fullPath.extension().wstring();
+            typeLabel = ext.empty() ? L"File" : std::format(L"{} File", ext);
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(file.fullPath, ec);
+            sizeLabel = ec ? L"-" : FormatByteSize(bytes);
+        }
+
+        std::wstring dateLabel = FormatLastWriteTime(file.fullPath);
+
+        ListView_SetItemText(listView_, index, 1, typeLabel.data());
+        ListView_SetItemText(listView_, index, 2, sizeLabel.data());
+        ListView_SetItemText(listView_, index, 3, dateLabel.data());
+        ++index;
     }
+
+    SendMessageW(listView_, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(listView_, nullptr, TRUE);
 }
 
 void FileList::DeleteItem(int index) {
@@ -165,9 +263,11 @@ void FileList::ShowProperties(int index) const {
             (static_cast<std::uint64_t>(fileInfo.nFileSizeHigh) << 32) | fileInfo.nFileSizeLow;
 
         const std::wstring message = std::format(
-            L"File: {}\n\nSize: {} bytes\nAttributes: {}",
+            L"File: {}\n\nSize: {} ({} bytes)\nModified: {}\nAttributes: 0x{:X}",
             fullPath.wstring(),
+            FormatByteSize(size),
             size,
+            FormatLastWriteTime(fullPath),
             fileInfo.dwFileAttributes
         );
 

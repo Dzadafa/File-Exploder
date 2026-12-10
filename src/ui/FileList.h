@@ -11,10 +11,12 @@ class FileList {
 public:
     void Create(HWND parent, HINSTANCE instance, HWND addressBar);
     void Resize(int x, int y, int width, int height) noexcept;
+    void AutoSizeColumns(int totalWidth) noexcept;
     void Load(const std::filesystem::path& path);
     void OnRightClick();
 
     [[nodiscard]] std::filesystem::path GetTarget(int index) const;
+    [[nodiscard]] int GetItemCount() const noexcept;
     [[nodiscard]] HWND GetHandle() const noexcept { return listView_; }
     [[nodiscard]] const std::filesystem::path& GetCurrentPath() const noexcept { return currentDirectory_; }
 

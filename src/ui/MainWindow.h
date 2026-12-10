@@ -11,8 +11,10 @@ public:
     static int Run(HINSTANCE instance, int showCmd);
 
     void NavigateTo(const std::filesystem::path& path);
+    void NavigateUp();
     void NavigateBack();
     void NavigateForward();
+    void RefreshCurrent();
 
 private:
     static constexpr UINT_PTR kIdFileList = 1;
@@ -21,6 +23,8 @@ private:
     static constexpr UINT_PTR kIdDriveBox = 4;
     static constexpr UINT_PTR kIdBtnBack = 5;
     static constexpr UINT_PTR kIdBtnForward = 6;
+    static constexpr UINT_PTR kIdBtnUp = 7;
+    static constexpr UINT_PTR kIdBtnRefresh = 8;
 
     FileList fileList_;
     History history_;
@@ -31,6 +35,9 @@ private:
     HWND driveBox_{nullptr};
     HWND btnBack_{nullptr};
     HWND btnForward_{nullptr};
+    HWND btnUp_{nullptr};
+    HWND btnRefresh_{nullptr};
+    HFONT uiFont_{nullptr};
     WNDPROC oldAddressProc_{nullptr};
 
     static LRESULT CALLBACK StaticWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -42,6 +49,8 @@ private:
     void OnCommand(WPARAM wParam);
     void OnNotify(LPARAM lParam);
 
+    void ApplyUiFont() noexcept;
     void RefreshDriveList();
     void UpdateButtons() noexcept;
+    void UpdateStatusBar(std::wstring_view selectionInfo = L"");
 };

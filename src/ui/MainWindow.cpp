@@ -50,6 +50,24 @@ LRESULT CALLBACK MainWindow::AddressBarProc(HWND hwnd, UINT msg, WPARAM wParam, 
     return CallWindowProcW(self->oldAddressProc_, hwnd, msg, wParam, lParam);
 }
 
+void MainWindow::ApplyUiFont() noexcept {
+    NONCLIENTMETRICSW ncm{};
+    ncm.cbSize = sizeof(NONCLIENTMETRICSW);
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSW), &ncm, 0) != FALSE) {
+        uiFont_ = CreateFontIndirectW(&ncm.lfMessageFont);
+    }
+
+    if (uiFont_ == nullptr) {
+        return;
+    }
+
+    for (HWND ctrl : {btnBack_, btnForward_, btnUp_, btnRefresh_, driveBox_, addressBar_, statusBar_, fileList_.GetHandle()}) {
+        if (ctrl != nullptr) {
+            SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        }
+    }
+}
+
 void MainWindow::RefreshDriveList() {
     SendMessageW(driveBox_, CB_RESETCONTENT, 0, 0);
     for (const auto& drive : FileSystem::GetDrives()) {
@@ -61,19 +79,53 @@ void MainWindow::RefreshDriveList() {
 void MainWindow::UpdateButtons() noexcept {
     EnableWindow(btnBack_, history_.CanGoBack() ? TRUE : FALSE);
     EnableWindow(btnForward_, history_.CanGoForward() ? TRUE : FALSE);
+
+    const auto& current = fileList_.GetCurrentPath();
+    const bool canGoUp = current.has_parent_path() && current != current.root_path();
+    EnableWindow(btnUp_, canGoUp ? TRUE : FALSE);
+}
+
+void MainWindow::UpdateStatusBar(std::wstring_view selectionInfo) {
+    if (statusBar_ == nullptr) {
+        return;
+    }
+
+    const int count = fileList_.GetItemCount();
+    const std::wstring leftText = std::format(L"  {} item(s)", count);
+    const std::wstring rightText = selectionInfo.empty()
+        ? std::format(L"  {}", fileList_.GetCurrentPath().wstring())
+        : std::format(L"  {}", selectionInfo);
+
+    SendMessageW(statusBar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(leftText.c_str()));
+    SendMessageW(statusBar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(rightText.c_str()));
 }
 
 void MainWindow::NavigateTo(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_directory(path, ec)) {
+        SetWindowTextW(addressBar_, fileList_.GetCurrentPath().c_str());
+        return;
+    }
+
     history_.Visit(path.wstring());
     fileList_.Load(path);
     UpdateButtons();
+    UpdateStatusBar();
     SetFocus(fileList_.GetHandle());
+}
+
+void MainWindow::NavigateUp() {
+    const auto& current = fileList_.GetCurrentPath();
+    if (current.has_parent_path() && current != current.root_path()) {
+        NavigateTo(current.parent_path());
+    }
 }
 
 void MainWindow::NavigateBack() {
     if (history_.CanGoBack()) {
         fileList_.Load(history_.GoBack());
         UpdateButtons();
+        UpdateStatusBar();
     }
 }
 
@@ -81,7 +133,14 @@ void MainWindow::NavigateForward() {
     if (history_.CanGoForward()) {
         fileList_.Load(history_.GoForward());
         UpdateButtons();
+        UpdateStatusBar();
     }
+}
+
+void MainWindow::RefreshCurrent() {
+    fileList_.Load(fileList_.GetCurrentPath());
+    UpdateButtons();
+    UpdateStatusBar();
 }
 
 void MainWindow::OnCreate(HINSTANCE instance) {
@@ -93,6 +152,16 @@ void MainWindow::OnCreate(HINSTANCE instance) {
     btnForward_ = CreateWindowW(
         L"BUTTON", L">", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(kIdBtnForward), instance, nullptr
+    );
+
+    btnUp_ = CreateWindowW(
+        L"BUTTON", L"^", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(kIdBtnUp), instance, nullptr
+    );
+
+    btnRefresh_ = CreateWindowW(
+        L"BUTTON", L"R", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(kIdBtnRefresh), instance, nullptr
     );
 
     driveBox_ = CreateWindowW(
@@ -116,42 +185,48 @@ void MainWindow::OnCreate(HINSTANCE instance) {
     );
 
     fileList_.Create(hwnd_, instance, addressBar_);
+    ApplyUiFont();
 
     const auto startDir = std::filesystem::current_path();
     history_.Initialize(startDir.wstring());
     fileList_.Load(startDir);
     UpdateButtons();
+    UpdateStatusBar();
 }
 
 void MainWindow::OnSize(int width, int height) {
     SendMessageW(statusBar_, WM_SIZE, 0, 0);
+    std::array<int, 2> parts{150, -1};
+    SendMessageW(statusBar_, SB_SETPARTS, static_cast<WPARAM>(parts.size()), reinterpret_cast<LPARAM>(parts.data()));
+
     RECT rcStatus{};
     GetWindowRect(statusBar_, &rcStatus);
     const int statusH = rcStatus.bottom - rcStatus.top;
 
-    constexpr int topBarH = 25;
-    constexpr int padding = 2;
+    constexpr int topBarH = 28;
+    constexpr int padding = 4;
     constexpr int btnW = 30;
-    constexpr int driveW = 60;
+    constexpr int driveW = 64;
 
-    if (btnBack_ != nullptr) {
-        MoveWindow(btnBack_, padding, padding, btnW, topBarH, TRUE);
-    }
-    if (btnForward_ != nullptr) {
-        MoveWindow(btnForward_, padding + btnW + padding, padding, btnW, topBarH, TRUE);
+    int x = padding;
+    for (HWND btn : {btnBack_, btnForward_, btnUp_, btnRefresh_}) {
+        if (btn != nullptr) {
+            MoveWindow(btn, x, padding, btnW, topBarH, TRUE);
+        }
+        x += btnW + padding;
     }
 
-    const int driveX = padding + btnW + padding + btnW + padding;
     if (driveBox_ != nullptr) {
-        MoveWindow(driveBox_, driveX, padding, driveW, 200, TRUE);
+        MoveWindow(driveBox_, x, padding, driveW, 220, TRUE);
     }
+    x += driveW + padding;
 
-    const int addrX = driveX + driveW + padding;
     if (addressBar_ != nullptr) {
-        MoveWindow(addressBar_, addrX, padding, width - addrX - padding, topBarH, TRUE);
+        MoveWindow(addressBar_, x, padding, width - x - padding, topBarH, TRUE);
     }
 
-    fileList_.Resize(0, topBarH + (padding * 2), width, height - statusH - (topBarH + padding * 2));
+    const int listTop = topBarH + (padding * 2);
+    fileList_.Resize(0, listTop, width, height - statusH - listTop);
 }
 
 void MainWindow::OnCommand(WPARAM wParam) {
@@ -161,6 +236,10 @@ void MainWindow::OnCommand(WPARAM wParam) {
         NavigateBack();
     } else if (id == kIdBtnForward) {
         NavigateForward();
+    } else if (id == kIdBtnUp) {
+        NavigateUp();
+    } else if (id == kIdBtnRefresh) {
+        RefreshCurrent();
     } else if (id == kIdDriveBox && HIWORD(wParam) == CBN_SELCHANGE) {
         const auto index = static_cast<int>(SendMessageW(driveBox_, CB_GETCURSEL, 0, 0));
         if (index != CB_ERR) {
@@ -188,6 +267,30 @@ void MainWindow::OnNotify(LPARAM lParam) {
                 ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
         }
+    } else if (lpnmh->code == LVN_KEYDOWN) {
+        const auto* keyDown = reinterpret_cast<const NMLVKEYDOWN*>(lParam);
+        if (keyDown->wVKey == VK_BACK) {
+            NavigateUp();
+        } else if (keyDown->wVKey == VK_F5) {
+            RefreshCurrent();
+        } else if (keyDown->wVKey == VK_RETURN) {
+            const int selected = ListView_GetNextItem(fileList_.GetHandle(), -1, LVNI_SELECTED);
+            if (selected != -1) {
+                const std::filesystem::path target = fileList_.GetTarget(selected);
+                std::error_code ec;
+                if (std::filesystem::is_directory(target, ec)) {
+                    NavigateTo(target);
+                } else {
+                    ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+        }
+    } else if (lpnmh->code == LVN_ITEMCHANGED) {
+        const auto* changed = reinterpret_cast<const NMLISTVIEW*>(lParam);
+        if ((changed->uChanged & LVIF_STATE) != 0 && (changed->uNewState & LVIS_SELECTED) != 0) {
+            const std::filesystem::path target = fileList_.GetTarget(changed->iItem);
+            UpdateStatusBar(target.filename().wstring());
+        }
     } else if (lpnmh->code == NM_RCLICK) {
         fileList_.OnRightClick();
     }
@@ -208,6 +311,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             OnNotify(lParam);
             return 0;
         case WM_DESTROY:
+            if (uiFont_ != nullptr) {
+                DeleteObject(uiFont_);
+                uiFont_ = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         default:
@@ -260,7 +367,7 @@ int MainWindow::Run(HINSTANCE instance, int showCmd) {
         title.c_str(),
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        800, 600,
+        960, 640,
         nullptr,
         nullptr,
         instance,
