@@ -17,21 +17,21 @@ A lightweight native Windows file manager built with modern **C++20**, **Win32 A
 ## Project Structure
 
 ```text
-├── .github/
-│   └── workflows/
-│       └─ ci.yml          # GitHub Actions CI pipeline (MinGW-w64 + NASM + CTest)
-├── src/
-│   ├── core.asm            # x64 NASM assembly routines
-�   ├─  main.cpp           # Win32 application entry point (wWinMain)
-│   ├── sys/
-│   │   ├─ FileSystem.*    # NT native directory scanner & drive enumeration
-│   │   └─ History.*       # Two-stack navigation history manager
-│   └──  ui/
-│       ├─ FileList.*      # ListView control wrapper
-│       └─ MainWindow.*    # Main application window & toolbar controls
-├──  tests/
-│   └──  test_main.cpp       # GoogleTest unit test suite
-└──  CMakeLists.txt          # CMake build & CTest configuration
+|-- .github/
+|   `-- workflows/
+|       `-- ci.yml          # GitHub Actions CI pipeline (MinGW-w64 + NASM + CTest)
+|-- src/
+|   |-- core.asm            # x64 NASM assembly routines
+|   |-- main.cpp            # Win32 application entry point (wWinMain)
+|   |-- sys/
+|   |   |-- FileSystem.*    # NT native directory scanner & drive enumeration
+|   |   `-- History.*       # Two-stack navigation history manager
+|   `-- ui/
+|       |-- FileList.*      # ListView control wrapper
+|       `-- MainWindow.*    # Main application window & toolbar controls
+|-- tests/
+|   `-- test_main.cpp       # GoogleTest unit test suite
+`-- CMakeLists.txt          # CMake build & CTest configuration
 ```
 
 ## Prerequisites
