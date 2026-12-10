@@ -12,19 +12,52 @@ endif()
 
 include_directories(src)
 
-set(SOURCES
-    src/main.cpp
+set(CORE_SOURCES
     src/core.asm
-    src/ui/MainWindow.cpp
-    src/ui/FileList.cpp
     src/sys/FileSystem.cpp
     src/sys/History.cpp
 )
 
-add_executable(${PROJECT_NAME} WIN32 ${SOURCES})
+set(GUI_SOURCES
+    src/main.cpp
+    src/ui/MainWindow.cpp
+    src/ui/FileList.cpp
+    ${CORE_SOURCES}
+)
+
+add_executable(${PROJECT_NAME} WIN32 ${GUI_SOURCES})
 
 if(MINGW)
     target_link_options(${PROJECT_NAME} PRIVATE -municode)
 endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE user32 kernel32 gdi32 shell32 comctl32 ole32 ntdll)
+
+option(BUILD_TESTING "Build unit tests" ON)
+
+if(BUILD_TESTING)
+    enable_testing()
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+    )
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+
+    add_executable(FileExploderTests
+        tests/test_main.cpp
+        ${CORE_SOURCES}
+    )
+
+    target_link_libraries(FileExploderTests PRIVATE
+        GTest::gtest_main
+        user32
+        kernel32
+        shell32
+        ntdll
+    )
+
+    include(GoogleTest)
+    gtest_discover_tests(FileExploderTests)
+endif()
